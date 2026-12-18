@@ -832,27 +832,17 @@ func semanticModuleExports(module Module, env *semanticEnv) SemanticModuleExport
 }
 
 func summarizeModuleEffects(module Module, env *semanticEnv) []SemanticModuleEffectSummary {
-	state := map[string]int{}
-	cache := map[string]SemanticModuleEffectSummary{}
-	var summarize func(FunctionDecl) SemanticModuleEffectSummary
-	summarize = func(fn FunctionDecl) SemanticModuleEffectSummary {
-		key := evt1OperationEffectKey(fn.Name, evt1FunctionParamSignature(fn))
-		if summary, ok := cache[key]; ok {
-			return summary
-		}
-		if state[key] == 1 {
-			return SemanticModuleEffectSummary{Operation: fn.Name, Effect: "Unknown", Origin: string(FactOriginCompilerAnalysis)}
-		}
-		state[key] = 1
-		if evt1KnownC11MathPrimitive(fn) {
-			summary := SemanticModuleEffectSummary{Operation: fn.Name, Signature: evt1FunctionParamSignature(fn), Effect: "NoAllocation", Origin: string(FactOriginCompilerAnalysis)}
-			cache[key], state[key] = summary, 2
-			return summary
+	// Leaf rules decide an operation without looking at callees. Operations
+	// with bodies are then solved together as a monotone fixpoint over
+	// NoAllocation < Unknown < Allocates, so recursion (including mutual
+	// recursion) resolves to the effect of its cycle instead of Unknown.
+	leaf := func(fn FunctionDecl) (SemanticModuleEffectSummary, bool) {
+		signature := evt1FunctionParamSignature(fn)
+		if evt1KnownC11EffectFreePrimitive(fn) {
+			return SemanticModuleEffectSummary{Operation: fn.Name, Signature: signature, Effect: "NoAllocation", Origin: string(FactOriginCompilerAnalysis)}, true
 		}
 		if _, machine, err := evt1MachineIntrinsic(fn); machine && err == nil {
-			summary := SemanticModuleEffectSummary{Operation: fn.Name, Signature: evt1FunctionParamSignature(fn), Effect: "NoAllocation", Origin: string(FactOriginCompilerAnalysis)}
-			cache[key], state[key] = summary, 2
-			return summary
+			return SemanticModuleEffectSummary{Operation: fn.Name, Signature: signature, Effect: "NoAllocation", Origin: string(FactOriginCompilerAnalysis)}, true
 		}
 		if effect, ok := evt1OperationEffectForFunction(env, fn); ok && effect.Effect == "Allocates" {
 			origin := FactOriginDeclaredEffect
@@ -861,17 +851,37 @@ func summarizeModuleEffects(module Module, env *semanticEnv) []SemanticModuleEff
 			} else if fn.ExternABI != "" {
 				origin = FactOriginExternalContractEffect
 			}
-			summary := SemanticModuleEffectSummary{Operation: fn.Name, Signature: evt1FunctionParamSignature(fn), Effect: "Allocates", Origin: string(origin)}
-			cache[key], state[key] = summary, 2
-			return summary
+			return SemanticModuleEffectSummary{Operation: fn.Name, Signature: signature, Effect: "Allocates", Origin: string(origin)}, true
 		}
 		if fn.Body == nil {
-			summary := SemanticModuleEffectSummary{Operation: fn.Name, Signature: evt1FunctionParamSignature(fn), Effect: "Unknown", Origin: string(FactOriginCompilerAnalysis)}
-			cache[key], state[key] = summary, 2
-			return summary
+			return SemanticModuleEffectSummary{Operation: fn.Name, Signature: signature, Effect: "Unknown", Origin: string(FactOriginCompilerAnalysis)}, true
 		}
-		effect := "NoAllocation"
-		origin := string(FactOriginCompilerAnalysis)
+		return SemanticModuleEffectSummary{}, false
+	}
+	type node struct {
+		fn      FunctionDecl
+		callees []string
+		unknown bool
+	}
+	nodes := map[string]*node{}
+	results := map[string]SemanticModuleEffectSummary{}
+	var order []string
+	var discover func(FunctionDecl) string
+	discover = func(fn FunctionDecl) string {
+		key := evt1OperationEffectKey(fn.Name, evt1FunctionParamSignature(fn))
+		if _, seen := results[key]; seen {
+			return key
+		}
+		if _, seen := nodes[key]; seen {
+			return key
+		}
+		if summary, ok := leaf(fn); ok {
+			results[key] = summary
+			return key
+		}
+		current := &node{fn: fn}
+		nodes[key] = current
+		order = append(order, key)
 		for _, call := range evt1DirectCallTargets(*fn.Body) {
 			if evt1AtomicIntrinsicName(call.Name) {
 				continue // validated C11 atomics use no allocation
@@ -879,38 +889,54 @@ func summarizeModuleEffects(module Module, env *semanticEnv) []SemanticModuleEff
 			if evt1InlineStorageInspectionName(call.Name) && len(env.functions[call.Name]) == 0 && env.templates[call.Name].Name == "" {
 				continue // metadata inspection or an existing storage view
 			}
-			candidates := env.functions[call.Name]
-			if call.Signature != "" {
-				var selected []FunctionDecl
-				for _, candidate := range candidates {
-					if evt1FunctionParamSignature(candidate) == call.Signature {
-						selected = append(selected, candidate)
-					}
-				}
-				candidates = selected
-			}
+			candidates := evt1CallCandidates(env, call)
 			if len(candidates) == 0 {
-				effect = "Unknown"
+				current.unknown = true
 				continue
 			}
 			for _, candidate := range candidates {
-				child := summarize(candidate)
-				if child.Effect == "Allocates" {
+				current.callees = append(current.callees, discover(candidate))
+			}
+		}
+		return key
+	}
+	for _, fn := range module.Functions {
+		discover(fn)
+	}
+	rank := map[string]int{"NoAllocation": 0, "Unknown": 1, "Allocates": 2}
+	for _, key := range order {
+		results[key] = SemanticModuleEffectSummary{Operation: nodes[key].fn.Name, Signature: evt1FunctionParamSignature(nodes[key].fn), Effect: "NoAllocation", Origin: string(FactOriginCompilerAnalysis)}
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, key := range order {
+			current := nodes[key]
+			effect, origin := "NoAllocation", string(FactOriginCompilerAnalysis)
+			if current.unknown {
+				effect = "Unknown"
+			}
+			for _, callee := range current.callees {
+				child := results[callee].Effect
+				if child == "Allocates" {
 					effect, origin = "Allocates", string(FactOriginDerivedCallEffect)
 					break
 				}
-				if child.Effect == "Unknown" {
+				if child == "Unknown" && rank[effect] < rank["Unknown"] {
 					effect = "Unknown"
 				}
 			}
-			if effect == "Allocates" {
-				break
+			if results[key].Effect != effect || results[key].Origin != origin {
+				summary := results[key]
+				summary.Effect, summary.Origin = effect, origin
+				results[key] = summary
+				changed = true
 			}
 		}
-		summary := SemanticModuleEffectSummary{Operation: fn.Name, Signature: evt1FunctionParamSignature(fn), Effect: effect, Origin: origin}
-		cache[key], state[key] = summary, 2
-		return summary
 	}
+	summarize := func(fn FunctionDecl) SemanticModuleEffectSummary {
+		return results[discover(fn)]
+	}
+	cache := results
 	var summaries []SemanticModuleEffectSummary
 	for _, fn := range module.Functions {
 		summaries = append(summaries, summarize(fn))

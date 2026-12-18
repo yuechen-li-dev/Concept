@@ -901,6 +901,53 @@ func (p *parser) parseForeignContractDecl() (ForeignContractDecl, OperationEffec
 				return ForeignContractDecl{}, OperationEffectDecl{}, err
 			}
 			decl.NonNullResult = true
+		case "NoThrow", "Blocks":
+			if (analysis.Lexeme == "NoThrow" && decl.NoThrow) || (analysis.Lexeme == "Blocks" && decl.Blocks) {
+				return ForeignContractDecl{}, OperationEffectDecl{}, evt1Diagnostic("FOREIGN_CONTRACT_FACT_DUPLICATE", "duplicate "+analysis.Lexeme+" requirement", analysis.Span)
+			}
+			if _, err = p.expect("("); err != nil {
+				return ForeignContractDecl{}, OperationEffectDecl{}, err
+			}
+			target, e := p.expectIdentifier("FOREIGN_CONTRACT_FACT_INVALID", "expected operation name")
+			if e != nil {
+				return ForeignContractDecl{}, OperationEffectDecl{}, e
+			}
+			if _, err = p.expect(")"); err != nil {
+				return ForeignContractDecl{}, OperationEffectDecl{}, err
+			}
+			if target.Lexeme != decl.Operation {
+				return ForeignContractDecl{}, OperationEffectDecl{}, evt1Diagnostic("FOREIGN_CONTRACT_TARGET_MISMATCH", "foreign "+analysis.Lexeme+" fact must name the bound operation", target.Span)
+			}
+			if analysis.Lexeme == "NoThrow" {
+				decl.NoThrow = true
+			} else {
+				decl.Blocks = true
+			}
+		case "Releases":
+			if decl.ReleasesParam != "" {
+				return ForeignContractDecl{}, OperationEffectDecl{}, evt1Diagnostic("FOREIGN_CONTRACT_FACT_DUPLICATE", "duplicate Releases requirement", analysis.Span)
+			}
+			if _, err = p.expect("("); err != nil {
+				return ForeignContractDecl{}, OperationEffectDecl{}, err
+			}
+			target, e := p.expectIdentifier("FOREIGN_CONTRACT_FACT_INVALID", "expected operation name")
+			if e != nil {
+				return ForeignContractDecl{}, OperationEffectDecl{}, e
+			}
+			if target.Lexeme != decl.Operation {
+				return ForeignContractDecl{}, OperationEffectDecl{}, evt1Diagnostic("FOREIGN_CONTRACT_TARGET_MISMATCH", "foreign Releases fact must name the bound operation", target.Span)
+			}
+			if _, err = p.expect(","); err != nil {
+				return ForeignContractDecl{}, OperationEffectDecl{}, err
+			}
+			parameter, e := p.expectIdentifier("FOREIGN_CONTRACT_FACT_INVALID", "expected released parameter name")
+			if e != nil {
+				return ForeignContractDecl{}, OperationEffectDecl{}, e
+			}
+			if _, err = p.expect(")"); err != nil {
+				return ForeignContractDecl{}, OperationEffectDecl{}, err
+			}
+			decl.ReleasesParam = parameter.Lexeme
 		case "Allocates":
 			if decl.Allocates {
 				return ForeignContractDecl{}, OperationEffectDecl{}, evt1Diagnostic("FOREIGN_CONTRACT_FACT_DUPLICATE", "duplicate Allocates requirement", analysis.Span)
@@ -983,7 +1030,7 @@ func (p *parser) parseForeignContractDecl() (ForeignContractDecl, OperationEffec
 			}
 			decl.HostAccessible = true
 		default:
-			return ForeignContractDecl{}, OperationEffectDecl{}, evt1Diagnostic("FOREIGN_CONTRACT_FACT_INVALID", "foreign contracts support Allocates, ExternalStorage, HostAccessible, and NonNull", analysis.Span)
+			return ForeignContractDecl{}, OperationEffectDecl{}, evt1Diagnostic("FOREIGN_CONTRACT_FACT_INVALID", "foreign contracts support Allocates, Blocks, ExternalStorage, HostAccessible, NoThrow, NonNull, and Releases", analysis.Span)
 		}
 		if _, err = p.expect(";"); err != nil {
 			return ForeignContractDecl{}, OperationEffectDecl{}, err
@@ -1032,8 +1079,8 @@ func (p *parser) parseOperationEffectDecl() (OperationEffectDecl, error) {
 	if err != nil {
 		return OperationEffectDecl{}, err
 	}
-	if effect.Lexeme != "Allocates" && effect.Lexeme != "NoAllocation" && effect.Lexeme != "InvalidatesBorrows" {
-		return OperationEffectDecl{}, evt1Diagnostic("OPERATION_EFFECT_INVALID", "supported operation effects are Allocates and InvalidatesBorrows", effect.Span)
+	if effect.Lexeme != "Allocates" && effect.Lexeme != "NoAllocation" && effect.Lexeme != "InvalidatesBorrows" && effect.Lexeme != "Blocks" {
+		return OperationEffectDecl{}, evt1Diagnostic("OPERATION_EFFECT_INVALID", "supported operation effects are Allocates, Blocks, and InvalidatesBorrows", effect.Span)
 	}
 	if _, err = p.expect("("); err != nil {
 		return OperationEffectDecl{}, err

@@ -80,6 +80,7 @@ type evt1ValueBinding struct {
 	source           Expr
 	declarationSpan  Span
 	objectBorrows    []string
+	releasedAt       Span
 }
 
 type evt1StorageState string
@@ -91,6 +92,11 @@ const (
 	evt1StorageMaybeMoved       evt1StorageState = "maybe_moved"
 	evt1StorageMaybeInitialized evt1StorageState = "maybe_initialized"
 	evt1StorageObjectEnded      evt1StorageState = "object_ended"
+	// A foreign handle passed to a declared Releases parameter. Copyable
+	// handle values otherwise stay readable, so release is tracked separately
+	// from ownership moves and names its release site.
+	evt1StorageReleased      evt1StorageState = "released"
+	evt1StorageMaybeReleased evt1StorageState = "maybe_released"
 )
 
 type evt1AccessPath struct {
@@ -486,6 +492,12 @@ func evt1JoinStorageState(a, b evt1StorageState) evt1StorageState {
 	if a == b {
 		return a
 	}
+	released := func(state evt1StorageState) bool {
+		return state == evt1StorageReleased || state == evt1StorageMaybeReleased
+	}
+	if released(a) || released(b) {
+		return evt1StorageMaybeReleased
+	}
 	if (a == evt1StorageInitialized || a == evt1StorageUninitialized || a == evt1StorageMaybeInitialized) &&
 		(b == evt1StorageInitialized || b == evt1StorageUninitialized || b == evt1StorageMaybeInitialized) {
 		return evt1StorageMaybeInitialized
@@ -503,6 +515,12 @@ func evt1MergeScopeStates(target, left, right *evt1Scope) {
 		rightBinding, rightOK := right.values[name]
 		if leftOK && rightOK {
 			binding.state = evt1JoinStorageState(leftBinding.state, rightBinding.state)
+			if binding.state == evt1StorageReleased || binding.state == evt1StorageMaybeReleased {
+				binding.releasedAt = leftBinding.releasedAt
+				if binding.releasedAt == (Span{}) {
+					binding.releasedAt = rightBinding.releasedAt
+				}
+			}
 			binding.objectState = evt1JoinStorageState(leftBinding.objectState, rightBinding.objectState)
 			seenBorrow := map[string]bool{}
 			binding.objectBorrows = nil
@@ -548,8 +566,50 @@ func evt1CheckReadableBinding(name string, binding evt1ValueBinding, span Span) 
 		return evt1Diagnostic("CV4503", fmt.Sprintf("use of %s is invalid because it is moved on some control-flow paths", name), span)
 	case evt1StorageObjectEnded:
 		return evt1Diagnostic("STORAGE_REFERENCE_AFTER_DESTROY", fmt.Sprintf("cannot use %s after the referenced object lifetime ended", name), span)
+	case evt1StorageReleased:
+		return evt1Diagnostic("FOREIGN_HANDLE_RELEASED", fmt.Sprintf("use of %s after it was released at %d:%d", name, binding.releasedAt.Line, binding.releasedAt.Column), span)
+	case evt1StorageMaybeReleased:
+		return evt1Diagnostic("FOREIGN_HANDLE_RELEASED", fmt.Sprintf("use of %s is invalid because it is released on some control-flow paths (release at %d:%d)", name, binding.releasedAt.Line, binding.releasedAt.Column), span)
 	default:
 		return nil
+	}
+}
+
+// evt1RecordForeignRelease ends a local handle binding passed to a declared
+// Releases parameter. Only a plain local name is tracked; a field or computed
+// argument is released without local state, as before this fact existed.
+func evt1RecordForeignRelease(env *semanticEnv, scope *evt1Scope, fn FunctionDecl, args []Expr, span Span) {
+	if fn.ExternABI == "" {
+		return
+	}
+	contract, found := env.foreignByOperation[fn.Name]
+	if !found || contract.ReleasesParam == "" {
+		return
+	}
+	for i, param := range fn.Params {
+		if param.Name != contract.ReleasesParam || i >= len(args) {
+			continue
+		}
+		arg := args[i]
+		for {
+			paren, ok := arg.(*ParenExpr)
+			if !ok {
+				break
+			}
+			arg = paren.Value
+		}
+		name, ok := arg.(*NameExpr)
+		if !ok {
+			return
+		}
+		for current := scope; current != nil; current = current.parent {
+			if binding, ok := current.values[name.Name]; ok {
+				binding.state = evt1StorageReleased
+				binding.releasedAt = span
+				current.values[name.Name] = binding
+				return
+			}
+		}
 	}
 }
 
@@ -792,12 +852,12 @@ func evt1AnalyzeModule(module Module, options evt1AnalysisOptions) (*semanticEnv
 		if effect.Effect == "NoAllocation" && effect.Origin != string(FactOriginModuleSummaryEffect) {
 			return nil, evt1Diagnostic("OPERATION_EFFECT_NEGATIVE_LIE", "NoAllocation cannot be declared; it is derived from the authoritative call graph", effect.Span)
 		}
-		if effect.Effect != "Allocates" && effect.Effect != "NoAllocation" && effect.Effect != "Unknown" && effect.Effect != "InvalidatesBorrows" {
+		if effect.Effect != "Allocates" && effect.Effect != "NoAllocation" && effect.Effect != "Unknown" && effect.Effect != "InvalidatesBorrows" && effect.Effect != "Blocks" {
 			return nil, evt1Diagnostic("OPERATION_EFFECT_INVALID", fmt.Sprintf("unknown operation effect summary %s", effect.Effect), effect.Span)
 		}
 		key := evt1OperationEffectKey(effect.Operation, effect.Signature)
-		if effect.Effect == "InvalidatesBorrows" {
-			key += "|InvalidatesBorrows"
+		if effect.Effect == "InvalidatesBorrows" || effect.Effect == "Blocks" {
+			key += "|" + effect.Effect
 		}
 		if _, exists := env.operationEffects[key]; exists {
 			return nil, evt1Diagnostic("OPERATION_EFFECT_DUPLICATE", fmt.Sprintf("duplicate operation effect for %s", effect.Operation), effect.Span)
@@ -2407,6 +2467,12 @@ func validateBlock(env *semanticEnv, scope *evt1Scope, returnType Type, block Bl
 			valueType, err := validateExprAgainstExpected(env, local, s.Value, target.t, templateInfo, inComptimeFn)
 			if err != nil {
 				return err
+			}
+			if name, isName := s.Target.(*NameExpr); isName && s.CompoundOp == "" {
+				// A whole new value re-initializes a released handle binding.
+				if binding, found := local.lookup(name.Name); found && (binding.state == evt1StorageReleased || binding.state == evt1StorageMaybeReleased) {
+					local.setState(name.Name, evt1StorageInitialized)
+				}
 			}
 			typeParam := ""
 			if templateInfo != nil {
@@ -4489,6 +4555,7 @@ func validateExpr(env *semanticEnv, scope *evt1Scope, expr Expr, templateInfo *e
 		if err := evt1CheckInvalidatingCall(env, scope, fn.Name, evt1FunctionParamSignature(fn), fn.Params, e.Args, e.Span, templateInfo); err != nil {
 			return Type{}, err
 		}
+		evt1RecordForeignRelease(env, scope, fn, e.Args, e.Span)
 		if fn.Async {
 			return Type{Name: "Async", Kind: TypeAsync, TypeArgs: []Type{evt1CanonicalType(env, fn.ReturnType)}, AsyncOrigin: fn.Name, Span: e.Span}, nil
 		}
@@ -6490,8 +6557,11 @@ func validateWhileStmt(env *semanticEnv, scope *evt1Scope, stmt WhileStmt, retur
 			return evt1Diagnostic("CV4206", fmt.Sprintf("comptime loop bound %d exceeds limit %d", value.IntValue, evt1ComptimeMaxLoopBound), stmt.Bound.exprSpan())
 		}
 	}
-	bodyScope := evt1CloneScope(scope)
-	if err := validateBlock(env, bodyScope, returnType, stmt.Body, templateInfo, inComptimeFn); err != nil {
+	bodyScope, err := evt1ValidateLoopBody(scope, func(entry *evt1Scope) (*evt1Scope, error) {
+		body := evt1CloneScope(entry)
+		return body, validateBlock(env, body, returnType, stmt.Body, templateInfo, inComptimeFn)
+	})
+	if err != nil {
 		return err
 	}
 	if stmt.Else != nil {
@@ -6507,6 +6577,36 @@ func validateWhileStmt(env *semanticEnv, scope *evt1Scope, stmt WhileStmt, retur
 	beforeScope := evt1CloneScope(scope)
 	evt1MergeScopeStates(scope, beforeScope, bodyScope)
 	return nil
+}
+
+// evt1ValidateLoopBody validates a loop body once from the loop-entry state.
+// When that pass leaves an outer binding moved or released, the next
+// iteration starts from that state, so the body is validated again from the
+// join of entry and first-pass exit. The lattice has height two, so one more
+// pass reaches the fixpoint. The common case pays for a single pass.
+func evt1ValidateLoopBody(entry *evt1Scope, validate func(*evt1Scope) (*evt1Scope, error)) (*evt1Scope, error) {
+	body, err := validate(entry)
+	if err != nil || !evt1LoopEndsOuterBinding(entry, body) {
+		return body, err
+	}
+	carried := evt1CloneScope(entry)
+	evt1MergeScopeStates(carried, evt1CloneScope(entry), body)
+	return validate(carried)
+}
+
+func evt1LoopEndsOuterBinding(entry, body *evt1Scope) bool {
+	for before, after := entry, body; before != nil && after != nil; before, after = before.parent, after.parent {
+		for name, binding := range before.values {
+			if binding.state != evt1StorageInitialized {
+				continue
+			}
+			switch after.values[name].state {
+			case evt1StorageMoved, evt1StorageMaybeMoved, evt1StorageReleased, evt1StorageMaybeReleased:
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func evt1ExprIdentity(expr Expr) string {
