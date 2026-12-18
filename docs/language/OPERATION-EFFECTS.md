@@ -1,5 +1,10 @@
 # Operation allocation effects
 
+`compiler.Blocks(Operation)` declares that an operation may block. It is the
+only declarable control effect; `NoBlocking`, `NoThrow`, and `Terminates` are
+derived from the call graph like `NoAllocation` and cannot be declared. See
+[control and foreign effects](../design/EVT1-CONTROL-AND-FOREIGN-EFFECTS.md).
+
 R7f2 adds `compiler.InvalidatesBorrows(Operation, resourceParameter)` to the existing operation-effect declarations. The parameter must be a reference; the fact travels in module artifacts and excludes conflicting lexical borrows at call sites. See [destructive resource effects](../design/EVT1-DESTRUCTIVE-RESOURCE-EFFECTS.md).
 
 Status: EVT1 R6d local authority implemented

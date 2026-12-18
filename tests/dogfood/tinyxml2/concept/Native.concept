@@ -34,4 +34,36 @@ foreign concept CreateDocumentContract on ConceptXmlCreate
 {
     requires compiler.Allocates(ConceptXmlCreate);
     requires compiler.NonNull(result);
+    requires compiler.NoThrow(ConceptXmlCreate);
+}
+
+// Every bridge entry point is declared noexcept in bridge/tinyxml2_bridge.h,
+// so no C++ exception can unwind into Concept. These are declared facts with
+// DeclaredForeign origin; the bridge author owns their truth.
+foreign concept IsNullContract on ConceptXmlIsNull { requires compiler.NoThrow(ConceptXmlIsNull); }
+foreign concept ParseContract on ConceptXmlParse { requires compiler.NoThrow(ConceptXmlParse); }
+foreign concept ChildCountContract on ConceptXmlChildCount { requires compiler.NoThrow(ConceptXmlChildCount); }
+foreign concept GetStatsContract on ConceptXmlGetStats { requires compiler.NoThrow(ConceptXmlGetStats); }
+foreign concept RoundTripContract on ConceptXmlRoundTripStats { requires compiler.NoThrow(ConceptXmlRoundTripStats); }
+
+// Destroy ends the document: any later use or second destroy of the same
+// local is rejected with FOREIGN_HANDLE_RELEASED.
+foreign concept DestroyDocumentContract on ConceptXmlDestroy
+{
+    requires compiler.Releases(ConceptXmlDestroy, document);
+    requires compiler.NoThrow(ConceptXmlDestroy);
+}
+
+// One complete document lifetime through the bridge.
+int CountChildrenOnce()
+{
+    byte* document = ConceptXmlCreate();
+    int status = ConceptXmlParse(document);
+    int children = ConceptXmlChildCount(document);
+    ConceptXmlDestroy(document);
+    if (status != 0)
+    {
+        return -1;
+    }
+    return children;
 }

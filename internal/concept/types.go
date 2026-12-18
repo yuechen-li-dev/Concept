@@ -560,6 +560,9 @@ type ForeignContractDecl struct {
 	HostAccessible bool   `json:"host_accessible,omitempty"`
 	Allocates      bool   `json:"allocates,omitempty"`
 	NonNullResult  bool   `json:"non_null_result,omitempty"`
+	NoThrow        bool   `json:"no_throw,omitempty"`
+	Blocks         bool   `json:"blocks,omitempty"`
+	ReleasesParam  string `json:"releases_parameter,omitempty"`
 	SourcePath     string `json:"source_path,omitempty"`
 	Span           Span   `json:"span"`
 }

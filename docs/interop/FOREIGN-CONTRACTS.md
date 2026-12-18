@@ -2,7 +2,7 @@
 
 Status: EVT1 R6j semantics implemented; exact source syntax is provisional and must be reviewed before language stabilization
 
-`extern "C"` declares only representation and linkage. It never makes a pointer trusted storage and never invents an effect. A separate foreign semantic declaration may bind one named extern operation to the bounded facts `Allocates`, `ExternalStorage<Space>`, and `HostAccessible`.
+`extern "C"` declares only representation and linkage. It never makes a pointer trusted storage and never invents an effect. A separate foreign semantic declaration may bind one named extern operation to the bounded facts `Allocates`, `ExternalStorage<Space>`, `HostAccessible`, and `NonNull`, which describe the returned storage, and `NoThrow`, `Blocks`, and `Releases(Operation, parameter)`, which describe behavior. A behavior-only contract gives its result no foreign region authority. See [control and foreign effects](../design/EVT1-CONTROL-AND-FOREIGN-EFFECTS.md).
 
 The current parser prototype writes this as:
 

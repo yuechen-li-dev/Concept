@@ -279,6 +279,9 @@ func evt1ProjectDirectAnalysis(env *semanticEnv, graph *ProofGraph, root string,
 	if goal == string(FactNoAllocation) && subjects[0].function != nil {
 		return evt1ProjectNoAllocation(env, graph, root, *subjects[0].function, map[string]bool{})
 	}
+	if evt1IsControlEffect(goal) && subjects[0].function != nil {
+		return evt1ProjectControlEffect(env, graph, root, goal, *subjects[0].function, map[string]bool{})
+	}
 	if goal == string(FactPrivileged) && subjects[0].function != nil {
 		privileged, known := evt1FunctionPrivileged(env, *subjects[0].function, map[string]bool{})
 		outcome := FactUnknown
@@ -644,8 +647,8 @@ func evt1ProjectNoAllocation(env *semanticEnv, graph *ProofGraph, root string, f
 		graph.addEdge(root, id, ProofDerivedFrom)
 		return FactProven
 	}
-	if evt1KnownC11MathPrimitive(fn) {
-		id := graph.addNode(ProofKnownFact, fn.Name+" NoAllocation", "compiler-known C11 math primitive", FactProven, FactOriginCompilerAnalysis, fn.Span)
+	if evt1KnownC11EffectFreePrimitive(fn) {
+		id := graph.addNode(ProofKnownFact, fn.Name+" NoAllocation", "compiler-known C11 primitive", FactProven, FactOriginCompilerAnalysis, fn.Span)
 		graph.addEdge(root, id, ProofDerivedFrom)
 		return FactProven
 	}
@@ -674,9 +677,13 @@ func evt1ProjectNoAllocation(env *semanticEnv, graph *ProofGraph, root string, f
 	}
 	visitKey := evt1OperationEffectKey(fn.Name, evt1FunctionParamSignature(fn))
 	if visiting[visitKey] {
-		id := graph.addNode(ProofMissingFact, fn.Name, "recursive call summary is not closed", FactUnknown, FactOriginCompilerAnalysis, fn.Span)
-		graph.addEdge(root, id, ProofBlockedBy)
-		return FactUnknown
+		// Allocation is a may-effect: a call back into an operation already on
+		// the current path adds no construct that the walk from that operation
+		// does not already visit, so the back edge is neutral for this root.
+		// Module summaries cache per operation and keep recursion Unknown.
+		id := graph.addNode(ProofKnownFact, fn.Name+" recursive call", "back edge to an operation already being analyzed; its body is counted once", FactProven, FactOriginCompilerAnalysis, fn.Span)
+		graph.addEdge(root, id, ProofDerivedFrom)
+		return FactProven
 	}
 	if fn.Body == nil {
 		id := graph.addNode(ProofMissingFact, fn.Name, "external operation has no compiler-known allocation summary", FactUnknown, FactOriginCompilerAnalysis, fn.Span)
@@ -696,16 +703,7 @@ func evt1ProjectNoAllocation(env *semanticEnv, graph *ProofGraph, root string, f
 			graph.addEdge(fnNode, id, ProofDerivedFrom)
 			continue
 		}
-		candidates := env.functions[name]
-		if call.Signature != "" {
-			var selected []FunctionDecl
-			for _, candidate := range candidates {
-				if evt1FunctionParamSignature(candidate) == call.Signature {
-					selected = append(selected, candidate)
-				}
-			}
-			candidates = selected
-		}
+		candidates := evt1CallCandidates(env, call)
 		// These compiler-defined operations only inspect inline metadata or
 		// return an existing storage view; none obtains storage.
 		if len(candidates) == 0 && env.templates[name].Name == "" && evt1InlineStorageInspectionName(name) {
@@ -770,38 +768,172 @@ func evt1InlineStorageInspectionName(name string) bool {
 
 func evt1DirectAsmStatements(block Block) []*AsmStmt {
 	var result []*AsmStmt
-	var visit func(Block)
-	visit = func(current Block) {
-		for _, statement := range current.Statements {
-			switch s := statement.(type) {
-			case *AsmStmt:
-				result = append(result, s)
-			case *IfStmt:
-				visit(s.Then)
-				if s.Else != nil {
-					visit(*s.Else)
-				}
-			case *WhileStmt:
-				visit(s.Body)
-				if s.Else != nil {
-					visit(*s.Else)
-				}
-			case *Block:
-				visit(*s)
-			case *TryStmt:
-				visit(s.Body)
-				for _, arm := range s.Except {
-					visit(arm.Body)
-				}
-			case *MatchStmt:
-				for _, arm := range s.Arms {
-					visit(arm.Block)
-				}
+	evt1WalkBody(block, func(statement Statement) {
+		if asm, ok := statement.(*AsmStmt); ok {
+			result = append(result, asm)
+		}
+	}, nil)
+	return result
+}
+
+// evt1WalkBody visits every statement and expression reachable in a body,
+// including loop, match, try, machine-reaction and callable-literal bodies.
+// Effect analyses (NoAllocation, NoThrow, NoBlocking, Terminates) and module
+// effect summaries depend on it being complete: a construct it skips is a
+// call the analyses silently treat as absent.
+func evt1WalkBody(block Block, onStatement func(Statement), onExpr func(Expr)) {
+	var visitExpr func(Expr)
+	var visitBlock func(Block)
+	visitCandidates := func(candidates []ScoredCandidate) {
+		for _, candidate := range candidates {
+			visitExpr(candidate.Guard)
+			visitExpr(candidate.Score)
+		}
+	}
+	visitExpr = func(expr Expr) {
+		if expr == nil {
+			return
+		}
+		if onExpr != nil {
+			onExpr(expr)
+		}
+		switch e := expr.(type) {
+		case *CastExpr:
+			visitExpr(e.Value)
+		case *InterpretExpr:
+			visitExpr(e.Value)
+		case *CallExpr:
+			visitExpr(e.Receiver)
+			for _, arg := range e.Args {
+				visitExpr(arg)
+			}
+		case *StructConstructExpr:
+			for _, arg := range e.Args {
+				visitExpr(arg)
+			}
+		case *ConstructExpr:
+			for _, arg := range e.Args {
+				visitExpr(arg)
+			}
+		case *ArrayLiteralExpr:
+			for _, element := range e.Elements {
+				visitExpr(element)
+			}
+		case *IfExpr:
+			visitExpr(e.Condition)
+			visitExpr(e.Then)
+			visitExpr(e.Else)
+		case *MatchExpr:
+			visitExpr(e.Subject)
+			for _, arm := range e.Arms {
+				visitExpr(arm.Value)
+			}
+		case *WithExpr:
+			visitExpr(e.Base)
+			for _, update := range e.Updates {
+				visitExpr(update.Value)
+			}
+		case *FieldExpr:
+			visitExpr(e.Receiver)
+		case *TemplateCallExpr:
+			for _, arg := range e.Args {
+				visitExpr(arg)
+			}
+		case *BinaryExpr:
+			visitExpr(e.Left)
+			visitExpr(e.Right)
+		case *UnaryExpr:
+			visitExpr(e.Value)
+		case *FailureExpr:
+			visitExpr(e.Value)
+			visitExpr(e.Else)
+		case *MoveExpr:
+			visitExpr(e.Value)
+		case *RefExpr:
+			visitExpr(e.Value)
+		case *ParenExpr:
+			visitExpr(e.Value)
+		case *AwaitExpr:
+			visitExpr(e.Value)
+		case *InferExpr:
+			visitCandidates(e.Candidates)
+		case *DecideExpr:
+			visitCandidates(e.Candidates)
+		case *CallableExpr:
+			for _, capture := range e.Captures {
+				visitExpr(capture.Source)
+			}
+			visitBlock(e.Body)
+		case *IndexExpr:
+			visitExpr(e.Base)
+			for _, index := range e.Indices {
+				visitExpr(index)
 			}
 		}
 	}
-	visit(block)
-	return result
+	visitBlock = func(current Block) {
+		for _, statement := range current.Statements {
+			if onStatement != nil {
+				onStatement(statement)
+			}
+			switch s := statement.(type) {
+			case *ExprStmt:
+				visitExpr(s.Value)
+			case *VarDecl:
+				visitExpr(s.Value)
+			case *AssignStmt:
+				visitExpr(s.Target)
+				visitExpr(s.Value)
+			case *ReturnStmt:
+				visitExpr(s.Value)
+			case *AssertStmt:
+				visitExpr(s.Condition)
+				visitExpr(s.Reason)
+			case *IfStmt:
+				visitExpr(s.Condition)
+				visitBlock(s.Then)
+				if s.Else != nil {
+					visitBlock(*s.Else)
+				}
+			case *WhileStmt:
+				visitExpr(s.Condition)
+				visitBlock(s.Body)
+				if s.Else != nil {
+					visitBlock(*s.Else)
+				}
+			case *ForeachStmt:
+				visitExpr(s.Source)
+				visitBlock(s.Body)
+			case *MatchStmt:
+				visitExpr(s.Subject)
+				for _, arm := range s.Arms {
+					visitBlock(arm.Block)
+				}
+			case *TryStmt:
+				visitBlock(s.Body)
+				for _, arm := range s.Except {
+					visitBlock(arm.Body)
+				}
+			case *TransitionMatchStmt:
+				visitExpr(s.Subject)
+				for _, arm := range s.Arms {
+					visitExpr(arm.Guard)
+				}
+			case *TransitionDecideStmt:
+				visitCandidates(s.Candidates)
+			case *TransitionInferStmt:
+				visitCandidates(s.Candidates)
+			case *OnStmt:
+				visitExpr(s.Guard)
+				visitBlock(s.Body)
+			case *MachineCompleteStmt:
+				visitExpr(s.Value)
+			case *Block:
+				visitBlock(*s)
+			}
+		}
+	}
+	visitBlock(block)
 }
 
 func evt1DirectTemplateInstances(env *semanticEnv, block Block) []*evt1TemplateInstance {
@@ -904,7 +1036,25 @@ func evt1DirectTemplateInstances(env *semanticEnv, block Block) []*evt1TemplateI
 	return instances
 }
 
-type evt1DirectCallTarget struct{ Name, Signature string }
+type evt1DirectCallTarget struct {
+	Name, Signature string
+}
+
+// evt1CallCandidates returns every same-named operation matching the call's
+// resolved signature, or every same-named operation when none is resolved.
+func evt1CallCandidates(env *semanticEnv, call evt1DirectCallTarget) []FunctionDecl {
+	candidates := env.functions[call.Name]
+	if call.Signature == "" {
+		return candidates
+	}
+	var selected []FunctionDecl
+	for _, candidate := range candidates {
+		if evt1FunctionParamSignature(candidate) == call.Signature {
+			selected = append(selected, candidate)
+		}
+	}
+	return selected
+}
 
 func evt1DirectCalls(block Block) []string {
 	seen := map[string]bool{}
@@ -920,94 +1070,28 @@ func evt1DirectCalls(block Block) []string {
 }
 func evt1DirectCallTargets(block Block) []evt1DirectCallTarget {
 	seen := map[string]evt1DirectCallTarget{}
-	var visitExpr func(Expr)
-	visitExpr = func(expr Expr) {
-		switch e := expr.(type) {
-		case *CastExpr:
-			visitExpr(e.Value)
-		case *InterpretExpr:
-			visitExpr(e.Value)
-		case *CallExpr:
-			_, machine := machineIntrinsics[e.Intrinsic]
-			if !e.Member && (e.Intrinsic == "" || machine) {
-				seen[e.Callee+"\x00"+e.resolvedSignature] = evt1DirectCallTarget{e.Callee, e.resolvedSignature}
+	evt1WalkBody(block, nil, func(expr Expr) {
+		e, ok := expr.(*CallExpr)
+		if !ok || e.CallableInvoke {
+			// A callable value is invoked through its environment; its body
+			// is visited at the literal, and an opaque parameter has no target.
+			if ok && e.CallableInvoke {
+				seen["\x00callable\x00"+e.Callee] = evt1DirectCallTarget{Name: e.Callee}
 			}
-			for _, arg := range e.Args {
-				visitExpr(arg)
-			}
-		case *StructConstructExpr:
-			for _, arg := range e.Args {
-				visitExpr(arg)
-			}
-		case *ConstructExpr:
-			for _, arg := range e.Args {
-				visitExpr(arg)
-			}
-		case *ArrayLiteralExpr:
-			for _, element := range e.Elements {
-				visitExpr(element)
-			}
-		case *IfExpr:
-			visitExpr(e.Condition)
-			visitExpr(e.Then)
-			visitExpr(e.Else)
-		case *TemplateCallExpr:
-			for _, arg := range e.Args {
-				visitExpr(arg)
-			}
-		case *BinaryExpr:
-			visitExpr(e.Left)
-			visitExpr(e.Right)
-		case *UnaryExpr:
-			visitExpr(e.Value)
-		case *FailureExpr:
-			visitExpr(e.Value)
-			if e.Else != nil {
-				visitExpr(e.Else)
-			}
-		case *MoveExpr:
-			visitExpr(e.Value)
-		case *RefExpr:
-			visitExpr(e.Value)
-		case *ParenExpr:
-			visitExpr(e.Value)
-		case *IndexExpr:
-			visitExpr(e.Base)
-			for _, index := range e.Indices {
-				visitExpr(index)
-			}
+			return
 		}
-	}
-	var visitBlock func(Block)
-	visitBlock = func(current Block) {
-		for _, statement := range current.Statements {
-			switch s := statement.(type) {
-			case *ExprStmt:
-				visitExpr(s.Value)
-			case *VarDecl:
-				visitExpr(s.Value)
-			case *AssignStmt:
-				visitExpr(s.Value)
-			case *ReturnStmt:
-				visitExpr(s.Value)
-			case *IfStmt:
-				visitExpr(s.Condition)
-				visitBlock(s.Then)
-				if s.Else != nil {
-					visitBlock(*s.Else)
-				}
-			case *WhileStmt:
-				visitExpr(s.Condition)
-				visitBlock(s.Body)
-				if s.Else != nil {
-					visitBlock(*s.Else)
-				}
-			case *Block:
-				visitBlock(*s)
-			}
+		_, machine := machineIntrinsics[e.Intrinsic]
+		// KNOWN GAP: member calls are not yet call-graph targets. Methods of
+		// generic class instances are validated in template context, where
+		// nested member calls normalize to name-only free calls with no
+		// candidate in the function table; following them turns existing
+		// library NoAllocation proofs Unknown rather than precise. Resolving
+		// concrete instance methods is the next blocker, recorded in
+		// docs/design/EVT1-CONTROL-AND-FOREIGN-EFFECTS.md.
+		if !e.Member && (e.Intrinsic == "" || machine) {
+			seen[e.Callee+"\x00"+e.resolvedSignature] = evt1DirectCallTarget{Name: e.Callee, Signature: e.resolvedSignature}
 		}
-	}
-	visitBlock(block)
+	})
 	names := make([]evt1DirectCallTarget, 0, len(seen))
 	for _, target := range seen {
 		names = append(names, target)
