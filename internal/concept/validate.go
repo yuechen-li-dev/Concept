@@ -305,6 +305,18 @@ func evt1ObjectBorrowForExpr(env *semanticEnv, scope *evt1Scope, expr Expr, temp
 	if !ok {
 		return nil
 	}
+	if !call.Member && call.SpanElementType != nil && len(call.Args) != 0 {
+		// A checked Span, ReadOnlySpan, Subspan, or AsBytes view borrows its
+		// source by place, without a ref operand. A span-valued source keeps
+		// its own borrow identity; any other place is the borrowed storage.
+		if sources := evt1ObjectBorrowForExpr(env, scope, call.Args[0], templateInfo); len(sources) != 0 {
+			return sources
+		}
+		if place, err := validateAssignable(env, scope, call.Args[0], templateInfo); err == nil {
+			return []string{evt1StoragePathKey(append([]string{place.path.Root}, place.path.Fields...))}
+		}
+		return nil
+	}
 	if !call.Member && (call.Callee == "Value" || call.Callee == "Initialize") && len(call.Args) != 0 {
 		if place, err := validateAssignable(env, scope, call.Args[0], templateInfo); err == nil {
 			return []string{evt1StoragePathKey(append([]string{place.path.Root}, place.path.Fields...))}
@@ -1533,12 +1545,16 @@ func evt1CheckInvalidatingCall(env *semanticEnv, scope *evt1Scope, operation, si
 		resource = ref.Value
 	}
 	var paths []string
+	resourceAlias := ""
 	if name, ok := resource.(*NameExpr); ok {
 		// A reference alias names its referent. A value that merely contains
 		// references is still a distinct resource: invalidating that value's
 		// derived borrows does not invalidate its referenced allocator.
 		if binding, found := scope.lookup(name.Name); found && binding.t.isReference() && len(binding.objectBorrows) != 0 {
 			paths = append(paths, binding.objectBorrows...)
+			// The alias is the resource operand itself, not a borrow derived
+			// from the resource's storage, so it cannot conflict with itself.
+			resourceAlias = name.Name
 		}
 	}
 	if len(paths) == 0 {
@@ -1554,6 +1570,12 @@ func evt1CheckInvalidatingCall(env *semanticEnv, scope *evt1Scope, operation, si
 		sort.Strings(names)
 		for _, name := range names {
 			binding := current.values[name]
+			if name == resourceAlias {
+				// Only the innermost binding is the operand; a shadowed
+				// outer binding of the same name is still checked.
+				resourceAlias = ""
+				continue
+			}
 			if binding.state != evt1StorageInitialized {
 				continue
 			}

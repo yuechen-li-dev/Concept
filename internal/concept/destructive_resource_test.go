@@ -200,3 +200,86 @@ async int Work() { Store store = Store{7}; Lease lease = Borrow(ref const store)
 		t.Fatalf("awaited destructive call = %v", err)
 	}
 }
+
+const spanDestructiveResourcePrelude = `profile Core;
+struct Buffer { int[4] slots; int count; };
+struct Holder { Buffer buf; };
+void Grow(ref Buffer b) { b.count = b.count + 1; }
+requires compiler.InvalidatesBorrows(Grow, b);
+void Touch(ref Buffer b) { b.slots[0] = 5; }
+`
+
+// A builtin span constructor borrows its source by place, without a ref
+// operand. The view must still conflict with a declared destructive effect.
+func TestSpanConstructorBorrowsSourceForDestructiveEffects(t *testing.T) {
+	for _, tc := range []struct{ name, body, borrower string }{
+		{"span_field", `Buffer buf = Buffer{}; Span<int> view = Span(buf.slots); Grow(ref buf); return view[0];`, "view"},
+		{"readonly_span", `Buffer buf = Buffer{}; ReadOnlySpan<int> view = ReadOnlySpan(buf.slots); Grow(ref buf); return view[0];`, "view"},
+		{"subspan", `Buffer buf = Buffer{}; Span<int> view = Span(buf.slots); Span<int> part = Subspan(view, 1, 2); Grow(ref buf); return part[0];`, "part"},
+		{"nested_field", `Holder h = Holder{}; Span<int> view = Span(h.buf.slots); Grow(ref h.buf); return view[0];`, "view"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := spanDestructiveResourcePrelude + "int Main() { " + tc.body + " }\n"
+			_, err := Parse(tc.name+".concept", source)
+			if err == nil || !strings.Contains(err.Error(), "DESTRUCTIVE_ACCESS_WITH_LIVE_BORROW") || !strings.Contains(err.Error(), "while "+tc.borrower+" borrows") {
+				t.Fatalf("span borrow conflict = %v", err)
+			}
+		})
+	}
+}
+
+// Distinct storage, ordinary mutation, and a destructive call after the view's
+// scope ends remain legal and execute natively.
+func TestSpanBorrowPermitsUnrelatedAndOrdinaryAccess(t *testing.T) {
+	source := spanDestructiveResourcePrelude + `int Main()
+{
+    Buffer first = Buffer{};
+    Buffer second = Buffer{};
+    int result = 0;
+    {
+        Span<int> view = Span(first.slots);
+        Grow(ref second);
+        Touch(ref first);
+        result = view[0];
+    }
+    Grow(ref first);
+    return result + first.count + second.count;
+}
+`
+	module, err := Parse("span_borrow_legal.concept", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputs, err := Generate(module, []byte(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runFoundationNativeHarness(t, outputs, "span_borrow_legal_harness.c", "#include \"span_borrow_legal.generated.h\"\nint main(void) { return concept_span_borrow_legal_main() == 7 ? 0 : 1; }\n")
+}
+
+// A reference alias passed as the destructive resource is the operand, not a
+// borrow derived from that resource's storage. Other live borrows still conflict.
+func TestReferenceAliasOperandIsNotItsOwnBorrow(t *testing.T) {
+	valid := spanDestructiveResourcePrelude + `int Main() { Buffer buf = Buffer{}; ref Buffer alias = ref buf; Grow(ref alias); Grow(ref alias); return alias.count; }
+`
+	module, err := Parse("alias_operand.concept", valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outputs, err := Generate(module, []byte(valid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runFoundationNativeHarness(t, outputs, "alias_operand_harness.c", "#include \"alias_operand.generated.h\"\nint main(void) { return concept_alias_operand_main() == 2 ? 0 : 1; }\n")
+	invalid := spanDestructiveResourcePrelude + `int Main() { Buffer buf = Buffer{}; Span<int> view = Span(buf.slots); ref Buffer alias = ref buf; Grow(ref alias); return view[0]; }
+`
+	_, err = Parse("alias_with_view.concept", invalid)
+	if err == nil || !strings.Contains(err.Error(), "while view borrows") {
+		t.Fatalf("alias with live view = %v", err)
+	}
+	shadowed := spanDestructiveResourcePrelude + `int Main() { Buffer buf = Buffer{}; ref Buffer alias = ref buf; { Buffer other = Buffer{}; ref Buffer alias = ref other; Grow(ref alias); } return alias.count; }
+`
+	if _, err := Parse("alias_shadowed.concept", shadowed); err != nil {
+		t.Fatalf("shadowed alias operand = %v", err)
+	}
+}
