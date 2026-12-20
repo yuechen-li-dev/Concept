@@ -17,6 +17,16 @@ func evt1ValidateForeignContracts(env *semanticEnv, contracts []ForeignContractD
 		if _, exists := env.foreignByOperation[contract.Operation]; exists {
 			return evt1Diagnostic("FOREIGN_CONTRACT_TARGET_DUPLICATE", fmt.Sprintf("foreign operation %s already has a semantic contract", contract.Operation), contract.Span)
 		}
+		if contract.ReleasesParam != "" {
+			index := evt1ForeignParameterIndex(env, contract.Operation, contract.ReleasesParam)
+			if index < 0 {
+				return evt1Diagnostic("FOREIGN_CONTRACT_PARAMETER_INVALID", fmt.Sprintf("foreign contract %s names missing parameter %s", contract.Name, contract.ReleasesParam), contract.Span)
+			}
+			released := evt1CanonicalType(env, functions[0].Params[index].Type)
+			if released.PointerTo == nil && released.Kind != TypeHandle {
+				return evt1Diagnostic("FOREIGN_CONTRACT_ABI_MISMATCH", fmt.Sprintf("released parameter %s must be a pointer or foreign handle", contract.ReleasesParam), functions[0].Params[index].Span)
+			}
+		}
 		if contract.NonNullResult && functions[0].ReturnType.PointerTo == nil {
 			return evt1Diagnostic("FOREIGN_CONTRACT_ABI_MISMATCH", fmt.Sprintf("foreign NonNull operation %s must return a pointer", contract.Operation), contract.Span)
 		}
@@ -58,4 +68,11 @@ func evt1ForeignParameterIndex(env *semanticEnv, operation, name string) int {
 		}
 	}
 	return -1
+}
+
+// describesResult reports whether a contract makes claims about the storage
+// its operation returns. Behavior-only contracts (NoThrow, Blocks, Releases)
+// leave the result an ordinary value with no foreign region authority.
+func (contract ForeignContractDecl) describesResult() bool {
+	return contract.Allocates || contract.AddressSpace.Name != "" || contract.HostAccessible || contract.NonNullResult
 }

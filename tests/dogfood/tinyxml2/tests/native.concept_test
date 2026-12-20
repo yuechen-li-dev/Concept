@@ -24,3 +24,12 @@ void NativeStructSchema()
 {
     Assert.Concept<NativeStatsSchema>(ConceptXmlStats, "native struct companion has the checked semantic accessor");
 }
+
+[[fact]]
+void DocumentLifetimeCrossesNoUnsafeBoundary()
+{
+    Assert.Equals(2, CountChildrenOnce(), "create, parse, count, destroy");
+    Assert.Concept<NoThrow>(CountChildrenOnce, "every reachable bridge call is declared noexcept");
+    Assert.Concept<NoBlocking>(CountChildrenOnce, "no reachable bridge call declares Blocks");
+    Assert.Concept<Terminates>(CountChildrenOnce, "no unbounded loop or recursion on the path");
+}

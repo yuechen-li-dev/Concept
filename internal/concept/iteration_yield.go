@@ -73,9 +73,18 @@ func validateForeachStmt(env *semanticEnv, scope *evt1Scope, stmt *ForeachStmt, 
 	} else if stmt.ItemType.isOwned() || !evt1TypeCopyable(env, element) {
 		return evt1Diagnostic("FOREACH_NONCOPYABLE_VALUE_ITEM", fmt.Sprintf("foreach value iteration would copy non-copyable %s; use ref iteration", element.String()), stmt.Span)
 	}
-	child := evt1CloneScope(scope)
-	child.declare(stmt.ItemName, evt1ValueBinding{t: stmt.ItemType, mutable: !stmt.ItemType.Const, state: evt1StorageInitialized, provenance: evt1LifetimeProvenance{Kind: evt1ProvenanceLocal, Depth: child.depth, Scoped: stmt.ItemType.Scoped}})
-	return validateBlock(env, child, returnType, stmt.Body, templateInfo, inComptimeFn)
+	body, err := evt1ValidateLoopBody(scope, func(entry *evt1Scope) (*evt1Scope, error) {
+		child := evt1CloneScope(entry)
+		child.declare(stmt.ItemName, evt1ValueBinding{t: stmt.ItemType, mutable: !stmt.ItemType.Const, state: evt1StorageInitialized, provenance: evt1LifetimeProvenance{Kind: evt1ProvenanceLocal, Depth: child.depth, Scoped: stmt.ItemType.Scoped}})
+		return child, validateBlock(env, child, returnType, stmt.Body, templateInfo, inComptimeFn)
+	})
+	if err != nil {
+		return err
+	}
+	// A body may run zero or more times: outer moves and releases join with
+	// the entry state instead of disappearing with the body scope.
+	evt1MergeScopeStates(scope, evt1CloneScope(scope), body)
+	return nil
 }
 
 func evt1ResolveForeachProtocol(env *semanticEnv, source Type, span Span) (Type, Type, error) {

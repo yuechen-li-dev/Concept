@@ -515,7 +515,7 @@ func evt1DeriveExprFactSummary(env *semanticEnv, expr Expr, params map[string]in
 	case *StructConstructExpr:
 		return evt1DeriveStructFactSummary(env, e, params, locals, derive)
 	case *CallExpr:
-		if contract, ok := env.foreignByOperation[e.Callee]; ok {
+		if contract, ok := env.foreignByOperation[e.Callee]; ok && contract.describesResult() {
 			summary := SemanticValueFactSummary{AddressSpace: contract.AddressSpace.Name, RegionOrigin: &SemanticSummaryExpr{Kind: "ExternalOrigin", Fact: contract.Name}, RelativeOffset: &SemanticSummaryExpr{Kind: "Constant"}, HostAccessible: map[bool]SemanticFactCertainty{true: FactProven, false: FactUnknown}[contract.HostAccessible], Origin: FactOriginDeclaredForeign, Authority: contract.Name, ProvenanceKind: string(evt1ProvenanceUnknown), Transport: []SemanticFactTransportStep{{Transform: FactTransformPreserve, Through: contract.Name, Detail: "foreign result facts are declared, not compiler-proven"}}}
 			if index := evt1ForeignParameterIndex(env, contract.Operation, contract.ExtentParam); index >= 0 && index < len(e.Args) {
 				summary.ByteExtent = evt1DeriveScalarSummary(e.Args[index], params, locals)
@@ -1024,7 +1024,7 @@ func evt1SemanticFactsForExpr(env *semanticEnv, scope *evt1Scope, expr Expr, t T
 			return instantiateSemanticFactSummary(summary, args, e.Callee)
 		}
 	case *CallExpr:
-		if contract, ok := env.foreignByOperation[e.Callee]; ok {
+		if contract, ok := env.foreignByOperation[e.Callee]; ok && contract.describesResult() {
 			out := &SemanticValueFacts{SubjectKind: SubjectFunctionResult, AddressSpace: contract.AddressSpace.Name, RegionOrigin: fmt.Sprintf("foreign:%s:%d:%d", contract.Name, e.Span.Line, e.Span.Column), RelativeOffset: SemanticKnownInt{Known: true}, HostAccessible: map[bool]SemanticFactCertainty{true: FactProven, false: FactUnknown}[contract.HostAccessible], Origin: FactOriginDeclaredForeign, Authority: contract.Name, Provenance: evt1LifetimeProvenance{Kind: evt1ProvenanceUnknown, Scoped: true}}
 			if index := evt1ForeignParameterIndex(env, contract.Operation, contract.ExtentParam); index >= 0 && index < len(e.Args) {
 				if value, known := evt1StaticInt(env, scope, e.Args[index]); known {

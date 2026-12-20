@@ -36,3 +36,19 @@ func evt1ModuleUsesC11Math(module Module) bool {
 	}
 	return false
 }
+
+// evt1KnownC11StringPrimitive recognizes the exact C11 declaration
+// `extern "C" usize strlen(string text)`. strlen reads a NUL-terminated
+// string, never allocates, blocks, or throws, and terminates on the
+// NUL-terminated strings Concept passes to it.
+func evt1KnownC11StringPrimitive(fn FunctionDecl) bool {
+	return fn.ExternABI == "C" && fn.Body == nil && fn.Name == "strlen" &&
+		fn.ReturnType.Name == "usize" && fn.ReturnType.Ownership == "" &&
+		len(fn.Params) == 1 && fn.Params[0].Type.Name == "string" && fn.Params[0].Type.Ownership == ""
+}
+
+// evt1KnownC11EffectFreePrimitive covers every C11 declaration whose effects
+// are compiler-known: no allocation, blocking, exceptions, or nontermination.
+func evt1KnownC11EffectFreePrimitive(fn FunctionDecl) bool {
+	return evt1KnownC11MathPrimitive(fn) || evt1KnownC11StringPrimitive(fn)
+}
